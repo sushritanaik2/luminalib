@@ -8,7 +8,7 @@
 
 ```bash
 # 1. Clone the repo
-git clone  && cd luminalib
+git clone https://github.com/sushritanaik2/luminalib && cd luminalib
 
 # 2. Copy env (defaults work out of the box in mock LLM mode)
 cp .env.example .env
