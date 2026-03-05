@@ -1,0 +1,158 @@
+version: "3.9"
+
+# ── Shared network ──
+networks:
+  luminalib_net:
+    driver: bridge
+
+# ── Named volumes ──
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+  ollama_data:
+  book_storage:
+
+# ── Services ──
+services:
+
+  # ── PostgreSQL ──
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-luminalib}
+      POSTGRES_USER: ${POSTGRES_USER:-luminalib}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-luminalib_secret}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-luminalib}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - luminalib_net
+
+  # ── Redis (Celery broker + result backend) ──
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - luminalib_net
+
+  # ── MinIO (S3-compatible local object storage) ──
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:-minioadmin}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # MinIO Console
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - luminalib_net
+
+  # ── Ollama (local LLM — llama3) ──
+  # NOTE: On machines without a GPU, set LLM_BACKEND=mock in .env to skip this.
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      - "11434:11434"
+    # Pull the model on first start (comment out if no GPU / slow connection)
+    entrypoint: ["/bin/sh", "-c", "ollama serve & sleep 5 && ollama pull llama3 && wait"]
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    networks:
+      - luminalib_net
+    profiles:
+      - gpu   # Only start with: docker-compose --profile gpu up
+
+  # ── LuminaLib API ──
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-luminalib}:${POSTGRES_PASSWORD:-luminalib_secret}@postgres:5432/${POSTGRES_DB:-luminalib}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    volumes:
+      - book_storage:/app/storage/books
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - luminalib_net
+
+  # ── Celery Worker ──
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-luminalib}:${POSTGRES_PASSWORD:-luminalib_secret}@postgres:5432/${POSTGRES_DB:-luminalib}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    volumes:
+      - book_storage:/app/storage/books
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - luminalib_net
+
+  # ── Flower (Celery monitoring — optional) ──
+  flower:
+    image: mher/flower:latest
+    restart: unless-stopped
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+    ports:
+      - "5555:5555"
+    depends_on:
+      - redis
+    networks:
+      - luminalib_net
+    profiles:
+      - monitoring
